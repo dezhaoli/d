@@ -18,7 +18,7 @@ function get_cookies()
 	if $IS_WSL; then
 		python3 get-chrome-cookies-win.py "$domain"
 	else
-		python get-chrome-cookies.py "$domain"
+		python3 get-chrome-cookies.py "$domain"
 	fi
 
 }

@@ -1,11 +1,12 @@
-import keyring
-import sys
-from hashlib import pbkdf2_hmac
+#!/usr/bin/env python3
+import binascii
+import hashlib
 import os
 import sqlite3
-from urlparse import urlparse
-from Crypto.Cipher import AES
-import binascii
+import subprocess
+import sys
+from urllib.parse import urlparse
+
 
 def parse_domain(hostname):
     parsed_url = urlparse(hostname)
@@ -19,11 +20,39 @@ def parse_domain(hostname):
         yield domain
         yield '.' + domain
 
-    
-def fetch_cookies(hostname, isChrome=True):
-    if not (sys.platform == 'darwin'):
-        raise ValueError('This script only works on macOS')
 
+def get_safe_storage_password(browser):
+    proc = subprocess.run(
+        ['security', 'find-generic-password', '-w', '-s', browser + ' Safe Storage', '-a', browser],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or 'cannot read %s Safe Storage from keychain' % browser)
+    return proc.stdout.rstrip('\r\n')
+
+
+def decrypt_value(key, host_key, encrypted_value):
+    if encrypted_value[:3] not in (b'v10', b'v11'):
+        return None
+    proc = subprocess.run(
+        ['openssl', 'enc', '-d', '-aes-128-cbc', '-K', key.hex(), '-iv', (b' ' * 16).hex(), '-nopad'],
+        input=encrypted_value[3:], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        return None
+    decrypted = proc.stdout
+    if decrypted:
+        pad = decrypted[-1]
+        if 1 <= pad <= 16 and decrypted.endswith(bytes([pad]) * pad):
+            decrypted = decrypted[:-pad]
+    # Chrome prefixes the plaintext with SHA256(host_key)
+    host_hash = hashlib.sha256(host_key.encode('utf8')).digest()
+    if decrypted.startswith(host_hash):
+        decrypted = decrypted[len(host_hash):]
+    return decrypted.decode('utf-8', errors='replace')
+
+
+def fetch_cookies(hostname, isChrome=True):
+    if sys.platform != 'darwin':
+        raise ValueError('This script only works on macOS')
 
     if isChrome:
         cookies_filepath = '~/Library/Application Support/Google/Chrome/Default/Cookies'
@@ -32,37 +61,29 @@ def fetch_cookies(hostname, isChrome=True):
         cookies_filepath = '~/Library/Application Support/Chromium/Default/Cookies'
         browser = 'Chromium'
 
-    password = keyring.get_password(browser + ' Safe Storage', browser)
-    cookies_erncrypt_key = pbkdf2_hmac(hash_name='sha1',
-                   password=password.encode('utf8'),
-                   salt=b'saltysalt',
-                   iterations=1003,
-                   dklen=16)
+    password = get_safe_storage_password(browser)
+    cookies_encrypt_key = hashlib.pbkdf2_hmac(
+        'sha1', password.encode('utf8'), b'saltysalt', 1003, dklen=16)
 
-
-    cookie_file_path = str(os.path.expanduser(cookies_filepath))
+    cookie_file_path = os.path.expanduser(cookies_filepath)
     print(cookie_file_path)
     print(hostname)
     with sqlite3.connect(cookie_file_path) as conn:
         cookies = dict()
-
         for domain in parse_domain(hostname):
             print(domain)
-            for name, value, encrypted_value_hex in conn.execute("SELECT name, value, HEX(encrypted_value) FROM cookies WHERE host_key LIKE ?", (domain,)) :
-                encrypted_value = binascii.unhexlify(encrypted_value_hex)
-                if value or (encrypted_value[:3] not in (b'v10', b'v11')):
-                    pass
-                else:
-                    cipher = AES.new(cookies_erncrypt_key , AES.MODE_CBC, IV=b' ' * 16)
-                    decrypted_value = cipher.decrypt(encrypted_value[3:])
-                    value = decrypted_value[32:].rstrip().decode('utf8')
-                cookies[name] = value
-
+            for host_key, name, value, encrypted_value_hex in conn.execute(
+                    'SELECT host_key, name, value, HEX(encrypted_value) FROM cookies WHERE host_key LIKE ?', (domain,)):
+                if not value and encrypted_value_hex:
+                    decrypted = decrypt_value(cookies_encrypt_key, host_key, binascii.unhexlify(encrypted_value_hex))
+                    if decrypted is not None:
+                        value = decrypted
+                if value is not None:
+                    cookies[name] = value
     return cookies
-            
+
 
 if __name__ == '__main__':
-    url = sys.argv[1]
-    cookies = fetch_cookies(url)
+    cookies = fetch_cookies(sys.argv[1])
     for key in cookies:
-        print key + '=' + cookies[key]
+        print(key + '=' + cookies[key])
