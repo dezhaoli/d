@@ -14,12 +14,7 @@ function get_cookies()
 	____ "$@"
 
 	cd "$(dirname "${BASH_SOURCE[0]}")"
-	
-	if $IS_WSL; then
-		python3 get-chrome-cookies-win.py "$domain"
-	else
-		python3 get-chrome-cookies.py "$domain"
-	fi
+	python3 get-chrome-cookies.py "$domain"
 
 }
 
